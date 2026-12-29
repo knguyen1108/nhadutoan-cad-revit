@@ -1,6 +1,7 @@
 """Autodesk Platform Services: OAuth 2-legged, OSS (signed S3 upload), Model Derivative."""
 import base64
 import math
+import ssl
 import time
 
 import httpx
@@ -16,6 +17,7 @@ class APSClient:
     def __init__(self, settings):
         self.s = settings
         self._tokens = {}
+        self._ssl = ssl.create_default_context()
 
     @property
     def configured(self):
@@ -29,7 +31,7 @@ class APSClient:
         if cached and cached[1] - time.time() > 120:
             return {"access_token": cached[0], "expires_in": int(cached[1] - time.time())}
         r = httpx.post(BASE + "/authentication/v2/token", auth=(self.s.client_id, self.s.client_secret),
-                       data={"grant_type": "client_credentials", "scope": scope}, timeout=30)
+                       data={"grant_type": "client_credentials", "scope": scope}, timeout=30, verify=self._ssl)
         if r.status_code != 200:
             raise APIError(400, "APS_AUTH_FAILED", "Key Autodesk không hợp lệ. Kiểm tra lại backend/.env.")
         data = r.json()
@@ -38,7 +40,7 @@ class APSClient:
 
     def _request(self, method, url, ok=(200, 201), **kw):
         headers = {"Authorization": "Bearer " + self.token()["access_token"], **kw.pop("headers", {})}
-        r = httpx.request(method, url, headers=headers, timeout=120, **kw)
+        r = httpx.request(method, url, headers=headers, timeout=120, verify=self._ssl, **kw)
         if r.status_code not in ok:
             raise APIError(500, "APS_ERROR", f"Autodesk trả lỗi {r.status_code}. Hãy thử lại sau.")
         return r
@@ -57,7 +59,7 @@ class APSClient:
                 signed = self._request("GET", url, params=params).json()
                 upload_key = signed["uploadKey"]
                 for part_url in signed["urls"]:
-                    httpx.put(part_url, content=f.read(CHUNK), timeout=600).raise_for_status()
+                    httpx.put(part_url, content=f.read(CHUNK), timeout=600, verify=self._ssl).raise_for_status()
                     done += 1
         object_id = self._request("POST", url, json={"uploadKey": upload_key}).json()["objectId"]
         return base64.urlsafe_b64encode(object_id.encode()).decode().rstrip("=")

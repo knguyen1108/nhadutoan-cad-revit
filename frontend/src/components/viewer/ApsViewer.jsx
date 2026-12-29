@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { Component, useEffect, useRef, useState } from 'react'
 import { Loader2, AlertTriangle } from 'lucide-react'
 import { api } from '../../services/api.js'
 import { STAGE_META } from '../../utils/format.js'
@@ -7,6 +7,8 @@ const APS_CSS = 'https://developer.api.autodesk.com/modelderivative/v2/viewers/7
 const APS_JS = 'https://developer.api.autodesk.com/modelderivative/v2/viewers/7.*/viewer3D.min.js'
 
 let sdkPromise = null
+let initPromise = null
+
 function loadApsSdk() {
   if (window.Autodesk?.Viewing) return Promise.resolve(window.Autodesk.Viewing)
   if (sdkPromise) return sdkPromise
@@ -21,16 +23,90 @@ function loadApsSdk() {
     script.src = APS_JS
     script.async = true
     script.onload = () => resolve(window.Autodesk.Viewing)
-    script.onerror = () => reject(new Error('Không tải được thư viện Autodesk Viewer từ CDN.'))
+    script.onerror = () => {
+      sdkPromise = null
+      reject(new Error('Không tải được thư viện Autodesk Viewer từ CDN.'))
+    }
     document.head.appendChild(script)
   })
   return sdkPromise
 }
 
+function initApsViewer(Viewing) {
+  if (initPromise) return initPromise
+  initPromise = new Promise((resolve, reject) => {
+    Viewing.Initializer(
+      {
+        env: 'AutodeskProduction2',
+        api: 'streamingV2',
+        getAccessToken: async (onSuccess) => {
+          try {
+            const data = await api.getApsToken()
+            onSuccess(data.access_token, data.expires_in)
+          } catch (e) {
+            initPromise = null
+            reject(e)
+          }
+        },
+      },
+      () => resolve(Viewing),
+    )
+  })
+  return initPromise
+}
+
+function resolveGeometryNode(root, defaultViewableGuid, sourceType) {
+  let node = defaultViewableGuid ? root.findByGuid(defaultViewableGuid) : null
+  // Model Derivative /metadata trả về guid của node con (type: "resource", vd primaryGraphics.f2d).
+  // Autodesk Viewer loadDocumentNode() bắt buộc phải nhận node cha có type === "geometry".
+  if (node && node.data?.type !== 'geometry') {
+    let cur = node.parent
+    while (cur && cur.data?.type !== 'geometry') cur = cur.parent
+    node = cur || null
+  }
+  if (!node) {
+    const wantRole = sourceType === 'dwg' ? '2d' : '3d'
+    node =
+      root.search({ type: 'geometry', role: wantRole })[0] ||
+      root.getDefaultGeometry() ||
+      root.search({ type: 'geometry' })[0]
+  }
+  return node
+}
+
+class ViewerErrorBoundary extends Component {
+  constructor(props) {
+    super(props)
+    this.state = { error: null }
+  }
+  static getDerivedStateFromError(error) {
+    return { error }
+  }
+  componentDidUpdate(prevProps) {
+    if (prevProps.resetKey !== this.props.resetKey && this.state.error) {
+      this.setState({ error: null })
+    }
+  }
+  render() {
+    if (this.state.error) {
+      return (
+        <div className="w-full h-full min-h-[380px] rounded-xl border border-rose-200 bg-rose-50 flex flex-col items-center justify-center p-6 text-center gap-2">
+          <AlertTriangle className="w-7 h-7 text-rose-600" />
+          <p className="text-sm font-semibold text-rose-800">Không hiển thị được mô hình</p>
+          <p className="text-xs text-rose-700 max-w-sm">
+            {this.state.error?.message || 'Trình xem Autodesk gặp sự cố khi mở bản vẽ.'}
+          </p>
+        </div>
+      )
+    }
+    return this.props.children
+  }
+}
+
 /**
  * Hiển thị mô hình 3D (.rvt) hoặc bản vẽ 2D (.dwg) qua Autodesk Platform Services Viewer SDK v7.
  */
-export function ApsViewer({
+function ApsViewerInner({
   urn,
   sourceType,
   defaultViewableGuid,
@@ -59,18 +135,23 @@ export function ApsViewer({
 
   const projectPins = () => {
     const viewer = viewerRef.current
-    if (!viewer) return
-    const next = commentsRef.current
-      .filter((c) => c.anchor?.anchor_type === 'world3d' || c.anchor?.anchor_type === 'sheet2d')
-      .map((c, idx) => {
-        const p = c.anchor.position
-        const THREE = window.THREE
-        if (!THREE || p?.x === undefined || p?.y === undefined) return null
-        const pt = viewer.worldToClient(new THREE.Vector3(p.x, p.y, p.z ?? 0))
-        return { comment: c, idx, x: pt.x, y: pt.y }
-      })
-      .filter(Boolean)
-    setPinCoords(next)
+    if (!viewer || !viewer.model) return
+    const THREE = window.THREE
+    if (!THREE) return
+    try {
+      const next = commentsRef.current
+        .filter((c) => c.anchor?.anchor_type === 'world3d' || c.anchor?.anchor_type === 'sheet2d')
+        .map((c, idx) => {
+          const p = c.anchor.position
+          if (p?.x === undefined || p?.y === undefined) return null
+          const pt = viewer.worldToClient(new THREE.Vector3(p.x, p.y, p.z ?? 0))
+          return { comment: c, idx, x: pt.x, y: pt.y }
+        })
+        .filter(Boolean)
+      setPinCoords(next)
+    } catch {
+      // Viewer may still be tearing down
+    }
   }
 
   useEffect(() => {
@@ -81,28 +162,13 @@ export function ApsViewer({
       if (!urn || !hostRef.current) return
       setLoading(true)
       setError(null)
+      setPinCoords([])
       try {
         const Viewing = await loadApsSdk()
         if (cancelled) return
 
-        await new Promise((resolve, reject) => {
-          Viewing.Initializer(
-            {
-              env: 'AutodeskProduction2',
-              api: 'streamingV2',
-              getAccessToken: async (onSuccess) => {
-                try {
-                  const data = await api.getApsToken()
-                  onSuccess(data.access_token, data.expires_in)
-                } catch (e) {
-                  reject(e)
-                }
-              },
-            },
-            resolve,
-          )
-        })
-        if (cancelled) return
+        await initApsViewer(Viewing)
+        if (cancelled || !hostRef.current) return
 
         localViewer = new Viewing.GuiViewer3D(hostRef.current, { extensions: [] })
         localViewer.start()
@@ -118,7 +184,7 @@ export function ApsViewer({
         })
 
         const handleClick = (ev) => {
-          if (!pinModeRef.current || !localViewer) return
+          if (!pinModeRef.current || !localViewer || !localViewer.model || !hostRef.current) return
           const rect = hostRef.current.getBoundingClientRect()
           const x = ev.clientX - rect.left
           const y = ev.clientY - rect.top
@@ -133,36 +199,41 @@ export function ApsViewer({
             camera_state: cam || null,
           })
         }
-        hostRef.current.addEventListener('click', handleClick)
-        localViewer.__cleanupClick = () => hostRef.current?.removeEventListener('click', handleClick)
+        const hostEl = hostRef.current
+        hostEl.addEventListener('click', handleClick)
+        localViewer.__cleanupClick = () => hostEl.removeEventListener('click', handleClick)
 
         await new Promise((resolve, reject) => {
           Viewing.Document.load(
             `urn:${urn}`,
             (doc) => {
-              const root = doc.getRoot()
-              let node = defaultViewableGuid ? root.findByGuid(defaultViewableGuid) : null
-              if (!node) {
-                node =
-                  root.getDefaultGeometry() ||
-                  root.search({ type: 'geometry', role: sourceType === 'dwg' ? '2d' : '3d' })[0]
+              if (cancelled || !viewerRef.current) {
+                resolve()
+                return
               }
+              const root = doc.getRoot()
+              const node = resolveGeometryNode(root, defaultViewableGuid, sourceType)
               if (!node) {
                 reject(new Error('Không tìm thấy góc nhìn hiển thị trong file đã dịch.'))
                 return
               }
-              localViewer.loadDocumentNode(doc, node).then(() => {
-                setLoading(false)
-                projectPins()
-                resolve()
-              }, reject)
+              localViewer.loadDocumentNode(doc, node).then(
+                () => {
+                  if (!cancelled) {
+                    setLoading(false)
+                    projectPins()
+                  }
+                  resolve()
+                },
+                (err) => reject(new Error(err?.message || 'Autodesk không mở được bản vẽ này.')),
+              )
             },
             (_code, msg) => reject(new Error(msg || 'Không tải được tài liệu từ Autodesk.')),
           )
         })
       } catch (err) {
         if (!cancelled) {
-          setError(err.message || 'Không khởi tạo được trình xem 3D/2D.')
+          setError(err?.message || 'Không khởi tạo được trình xem 3D/2D.')
           setLoading(false)
         }
       }
@@ -171,9 +242,15 @@ export function ApsViewer({
     init()
     return () => {
       cancelled = true
-      if (viewerRef.current) {
-        viewerRef.current.__cleanupClick?.()
-        viewerRef.current.finish()
+      if (localViewer) {
+        try {
+          localViewer.__cleanupClick?.()
+          localViewer.finish()
+        } catch {
+          // Safe teardown if Autodesk Viewer failed mid-init
+        }
+      }
+      if (viewerRef.current === localViewer) {
         viewerRef.current = null
       }
     }
@@ -182,7 +259,7 @@ export function ApsViewer({
   // Isolate stage elements when stage filter changes
   useEffect(() => {
     const viewer = viewerRef.current
-    if (!viewer || loading) return
+    if (!viewer || !viewer.model || loading) return
     if (selectedStage === 'all') {
       viewer.isolate([])
       viewer.showAll()
@@ -202,7 +279,7 @@ export function ApsViewer({
 
   // Reset camera
   useEffect(() => {
-    if (resetTick > 0 && viewerRef.current) {
+    if (resetTick > 0 && viewerRef.current?.model) {
       viewerRef.current.isolate([])
       viewerRef.current.fitToView()
     }
@@ -211,7 +288,7 @@ export function ApsViewer({
   // Focus camera to a selected comment pin
   useEffect(() => {
     const viewer = viewerRef.current
-    if (!focusComment || !viewer) return
+    if (!focusComment || !viewer?.model) return
     if (focusComment.anchor?.camera_state) {
       viewer.restoreState({ viewport: focusComment.anchor.camera_state })
     } else if (focusComment.anchor?.db_id) {
@@ -270,5 +347,13 @@ export function ApsViewer({
         </div>
       )}
     </div>
+  )
+}
+
+export function ApsViewer(props) {
+  return (
+    <ViewerErrorBoundary resetKey={`${props.urn}-${props.defaultViewableGuid}`}>
+      <ApsViewerInner {...props} />
+    </ViewerErrorBoundary>
   )
 }
